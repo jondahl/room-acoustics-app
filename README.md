@@ -39,3 +39,7 @@ npm run build   # production build to dist/
 ```
 
 Built with React, Vite, and Tailwind. Pushes to `main` deploy to Vercel automatically.
+
+## License
+
+[MIT](LICENSE)
