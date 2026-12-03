@@ -1,322 +1,53 @@
 import React, { useState, useMemo, useEffect } from 'react';
 
-const SPEED_OF_SOUND = 1130; // ft/s
-
-// ============== ACOUSTIC CALCULATIONS ==============
-
-const calcModeFreq = (n, m, l, length, width, height) => {
-  const termL = n > 0 ? (n / length) ** 2 : 0;
-  const termW = m > 0 ? (m / width) ** 2 : 0;
-  const termH = l > 0 ? (l / height) ** 2 : 0;
-  if (termL + termW + termH === 0) return 0;
-  return (SPEED_OF_SOUND / 2) * Math.sqrt(termL + termW + termH);
-};
-
-const getModeType = (n, m, l) => {
-  const nonZero = [n, m, l].filter(x => x > 0).length;
-  if (nonZero === 1) return { type: 'axial', level: 0 };
-  if (nonZero === 2) return { type: 'tangential', level: -3 };
-  return { type: 'oblique', level: -6 };
-};
-
-const generateModes = (length, width, height, maxFreq, maxOrder = 6) => {
-  const modes = [];
-  for (let n = 0; n <= maxOrder; n++) {
-    for (let m = 0; m <= maxOrder; m++) {
-      for (let l = 0; l <= maxOrder; l++) {
-        if (n === 0 && m === 0 && l === 0) continue;
-        const freq = calcModeFreq(n, m, l, length, width, height);
-        if (freq > 0 && freq <= maxFreq) {
-          const { type, level } = getModeType(n, m, l);
-          modes.push({ n, m, l, freq, type, level });
-        }
-      }
-    }
-  }
-  return modes.sort((a, b) => a.freq - b.freq);
-};
-
-const calcPressureAtPosition = (x, y, z, mode, room, wallOpenings) => {
-  const { n, m, l } = mode;
-  const { length, width, height } = room;
-
-  let pX = n > 0 ? Math.cos(n * Math.PI * x / length) : 1;
-  let pY = m > 0 ? Math.cos(m * Math.PI * y / width) : 1;
-  let pZ = l > 0 ? Math.cos(l * Math.PI * z / height) : 1;
-
-  let rawPressure = Math.abs(pX * pY * pZ);
-
-  // Calculate mode strength based on wall openings
-  // Mode requires reflections from both walls - multiplicative
-  let modeStrength = 1.0;
-  if (m > 0) {
-    modeStrength *= (1 - wallOpenings.left / 100) * (1 - wallOpenings.right / 100);
-  }
-  if (n > 0) {
-    modeStrength *= (1 - wallOpenings.front / 100) * (1 - wallOpenings.rear / 100);
-  }
-
-  // Push pressure toward neutral (0.5) as mode weakens
-  // Full strength: peaks stay at 1, nulls stay at 0
-  // No mode: everything becomes 0.5 (neutral)
-  const pressure = 0.5 + (rawPressure - 0.5) * modeStrength;
-
-  return pressure;
-};
-
-const calcDipoleExcitation = (speaker, mode, room) => {
-  const { x, y, z, orientation } = speaker;
-  const { length, width, height } = room;
-  const { n, m, l, freq } = mode;
-  
-  // Base pressure at position
-  let pX = n > 0 ? Math.cos(n * Math.PI * x / length) : 1;
-  let pY = m > 0 ? Math.cos(m * Math.PI * y / width) : 1;
-  let pZ = l > 0 ? Math.cos(l * Math.PI * z / height) : 1;
-  let basePressure = Math.abs(pX * pY * pZ);
-  
-  // Dipole cancellation based on orientation
-  const wavelength = SPEED_OF_SOUND / freq;
-  const dipoleDepth = 1.5; // ft, approximate
-  const phaseDiff = (dipoleDepth / wavelength) * 360;
-  
-  let cancellationFactor = 1;
-  
-  // orientation: 0 = facing listener (along length), 90 = facing sideways
-  const orientRad = (orientation || 0) * Math.PI / 180;
-  
-  // Length modes affected when facing along length
-  if (n > 0) {
-    const lengthEffect = Math.abs(Math.cos(orientRad));
-    cancellationFactor *= 1 - lengthEffect * (1 - Math.abs(Math.cos(phaseDiff * Math.PI / 360)));
-  }
-  
-  // Width modes affected when facing sideways
-  if (m > 0) {
-    const widthEffect = Math.abs(Math.sin(orientRad));
-    cancellationFactor *= 1 - widthEffect * (1 - Math.abs(Math.cos(phaseDiff * Math.PI / 360)));
-  }
-  
-  // Height modes less affected
-  if (l > 0) {
-    cancellationFactor *= 0.9;
-  }
-  
-  return basePressure * cancellationFactor;
-};
-
-const calcSBIR = (speaker, room) => {
-  const { x, y, z } = speaker;
-  const { length, width, height } = room;
-  
-  const distances = [
-    { boundary: 'Front wall', distance: x },
-    { boundary: 'Rear wall', distance: length - x },
-    { boundary: 'Left wall', distance: y },
-    { boundary: 'Right wall', distance: width - y },
-    { boundary: 'Floor', distance: z },
-    { boundary: 'Ceiling', distance: height - z },
-  ];
-  
-  return distances
-    .filter(d => d.distance > 0.1)
-    .map(d => ({
-      ...d,
-      freq: SPEED_OF_SOUND / (2 * d.distance),
-    }))
-    .sort((a, b) => a.freq - b.freq);
-};
-
-const calcBoundaryGain = (speaker, room, wallOpenings) => {
-  const { x, y, z, type } = speaker;
-  const { length, width, height } = room;
-  const threshold = 2;
-  
-  let gain = 0;
-  const isMonopole = type !== 'Large Dipole';
-  const gainPerBoundary = isMonopole ? 3 : 1.5;
-  
-  if (z < threshold) gain += gainPerBoundary; // floor
-  if (height - z < threshold) gain += gainPerBoundary; // ceiling
-  if (x < threshold) gain += gainPerBoundary * (1 - wallOpenings.front / 100);
-  if (length - x < threshold) gain += gainPerBoundary * (1 - wallOpenings.rear / 100);
-  if (y < threshold) gain += gainPerBoundary * (1 - wallOpenings.left / 100);
-  if (width - y < threshold) gain += gainPerBoundary * (1 - wallOpenings.right / 100);
-  
-  return gain;
-};
-
-const calcSchroederFreq = (volume, rt60 = 0.4) => {
-  const volumeM3 = volume * 0.0283168; // ft³ to m³
-  return 2000 * Math.sqrt(rt60 / volumeM3);
-};
-
-// ============== SUBWOOFER OPTIMIZER ==============
-
-// Pressure with sign preserved (for phase cancellation calculations)
-const calcPressureWithSign = (pos, mode, room) => {
-  const pX = mode.n > 0 ? Math.cos(mode.n * Math.PI * pos.x / room.length) : 1;
-  const pY = mode.m > 0 ? Math.cos(mode.m * Math.PI * pos.y / room.width) : 1;
-  const pZ = mode.l > 0 ? Math.cos(mode.l * Math.PI * pos.z / room.height) : 1;
-  return pX * pY * pZ; // Signed value for phase relationships
-};
-
-// Calculate predicted frequency response for a subwoofer configuration
-const calcPredictedFR = (subPositions, modes, room, listener, freqRange = [20, 120]) => {
-  const frequencies = [];
-  for (let f = freqRange[0]; f <= freqRange[1]; f += 2) frequencies.push(f);
-
-  return frequencies.map(freq => {
-    // Find modes that contribute at this frequency (within modal bandwidth)
-    const bandwidth = freq / 8; // Q ~ 8 for room modes
-    const nearbyModes = modes.filter(m => Math.abs(m.freq - freq) < bandwidth);
-
-    // Calculate net contribution from all modes
-    let totalPressure = 0;
-    nearbyModes.forEach(mode => {
-      // How much the LP couples to this mode
-      const lpCoupling = calcPressureWithSign(listener, mode, room);
-
-      // Sum sub excitations (with sign for phase cancellation)
-      const netSubExcitation = subPositions.reduce((sum, sub) => {
-        return sum + calcPressureWithSign(sub, mode, room);
-      }, 0);
-
-      // Weight by mode type (axial modes are stronger)
-      const typeWeight = mode.type === 'axial' ? 1.0 : mode.type === 'tangential' ? 0.5 : 0.25;
-
-      // Mode contribution = sub excitation × LP coupling × type weight
-      const modeContribution = netSubExcitation * lpCoupling * typeWeight;
-      totalPressure += modeContribution;
-    });
-
-    // Add baseline (direct sound contribution, prevents -Infinity dB)
-    const baseline = 0.5;
-    totalPressure += baseline;
-
-    // Convert to dB (relative)
-    const dB = 20 * Math.log10(Math.abs(totalPressure));
-    return { freq, dB, pressure: totalPressure };
-  });
-};
-
-// Standard deviation helper
-const standardDeviation = (arr) => {
-  const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
-  const variance = arr.reduce((sum, val) => sum + (val - mean) ** 2, 0) / arr.length;
-  return Math.sqrt(variance);
-};
-
-// Score a subwoofer configuration based on FR flatness
-const scoreSubConfig = (subPositions, modes, room, listener) => {
-  const fr = calcPredictedFR(subPositions, modes, room, listener);
-  const dBValues = fr.map(r => r.dB);
-
-  // Primary metrics: FR flatness
-  const peakToPeak = Math.max(...dBValues) - Math.min(...dBValues);
-  const stdDev = standardDeviation(dBValues);
-
-  // Score: lower peak-to-peak = better (scaled so ±15dB → ~50 score)
-  const flatnessScore = Math.max(0, 100 - peakToPeak * 3);
-
-  // Calculate mode-by-mode details for expanded view
-  const modeDetails = modes.filter(m => m.freq <= 120).map(mode => {
-    const lpCoupling = calcPressureWithSign(listener, mode, room);
-    const netSubExcitation = subPositions.reduce((sum, sub) => {
-      return sum + calcPressureWithSign(sub, mode, room);
-    }, 0);
-    const effectiveImpact = Math.abs(netSubExcitation * lpCoupling);
-
-    return {
-      mode,
-      lpPressure: Math.abs(lpCoupling),
-      netExcitation: netSubExcitation,
-      absExcitation: Math.abs(netSubExcitation),
-      effectiveImpact,
-      isCancelled: Math.abs(netSubExcitation) < 0.2 && subPositions.length > 1,
-    };
-  });
-
-  return {
-    overall: flatnessScore,
-    peakToPeak,
-    stdDev,
-    fr,
-    modeDetails,
-  };
-};
-
-// 16 floor positions for subwoofer placement (all at z=0, offset 0.5ft from walls)
-const FLOOR_POSITIONS = {
-  // Corners (4)
-  FL:   { name: 'Front-Left Corner',           getPos: (r) => ({ x: 0.5, y: 0.5, z: 0 }) },
-  FR:   { name: 'Front-Right Corner',          getPos: (r) => ({ x: 0.5, y: r.width - 0.5, z: 0 }) },
-  RL:   { name: 'Rear-Left Corner',            getPos: (r) => ({ x: r.length - 0.5, y: 0.5, z: 0 }) },
-  RR:   { name: 'Rear-Right Corner',           getPos: (r) => ({ x: r.length - 0.5, y: r.width - 0.5, z: 0 }) },
-  // Front Wall (3)
-  F14:  { name: 'Front Wall 1/4 from Left',    getPos: (r) => ({ x: 0.5, y: r.width * 0.25, z: 0 }) },
-  FM:   { name: 'Front Wall Center',           getPos: (r) => ({ x: 0.5, y: r.width * 0.5, z: 0 }) },
-  F34:  { name: 'Front Wall 3/4 from Left',    getPos: (r) => ({ x: 0.5, y: r.width * 0.75, z: 0 }) },
-  // Rear Wall (3)
-  R14:  { name: 'Rear Wall 1/4 from Left',     getPos: (r) => ({ x: r.length - 0.5, y: r.width * 0.25, z: 0 }) },
-  RM:   { name: 'Rear Wall Center',            getPos: (r) => ({ x: r.length - 0.5, y: r.width * 0.5, z: 0 }) },
-  R34:  { name: 'Rear Wall 3/4 from Left',     getPos: (r) => ({ x: r.length - 0.5, y: r.width * 0.75, z: 0 }) },
-  // Left Wall (3)
-  L14:  { name: 'Left Wall 1/4 from Front',    getPos: (r) => ({ x: r.length * 0.25, y: 0.5, z: 0 }) },
-  LM:   { name: 'Left Wall Center',            getPos: (r) => ({ x: r.length * 0.5, y: 0.5, z: 0 }) },
-  L34:  { name: 'Left Wall 3/4 from Front',    getPos: (r) => ({ x: r.length * 0.75, y: 0.5, z: 0 }) },
-  // Right Wall (3)
-  Ri14: { name: 'Right Wall 1/4 from Front',   getPos: (r) => ({ x: r.length * 0.25, y: r.width - 0.5, z: 0 }) },
-  RiM:  { name: 'Right Wall Center',           getPos: (r) => ({ x: r.length * 0.5, y: r.width - 0.5, z: 0 }) },
-  Ri34: { name: 'Right Wall 3/4 from Front',   getPos: (r) => ({ x: r.length * 0.75, y: r.width - 0.5, z: 0 }) },
-};
-
-// Generate all k-combinations from an array
-const combinations = (arr, k) => {
-  if (k === 1) return arr.map(x => [x]);
-  if (k === arr.length) return [arr];
-  const result = [];
-  for (let i = 0; i <= arr.length - k; i++) {
-    const head = arr[i];
-    const tailCombos = combinations(arr.slice(i + 1), k - 1);
-    for (const tail of tailCombos) {
-      result.push([head, ...tail]);
-    }
-  }
-  return result;
-};
-
-// Generate all configurations for N subs
-const generateAllConfigurations = (numSubs, room) => {
-  const positionKeys = Object.keys(FLOOR_POSITIONS);
-  const combos = combinations(positionKeys, numSubs);
-
-  return combos.map(keys => ({
-    keys,
-    name: keys.map(k => FLOOR_POSITIONS[k].name).join(' + '),
-    positions: keys.map(k => FLOOR_POSITIONS[k].getPos(room)),
-  }));
-};
+import {
+  SPEAKER_TYPES,
+  calcBoundaryGain,
+  calcDipoleExcitation,
+  calcModeFreq,
+  calcPressureAtPosition,
+  calcSBIR,
+  calcSchroederFreq,
+  generateModes,
+  optimizeSubs,
+  parseConfig,
+  safeRoom,
+} from './acoustics.js';
 
 // ============== UI COMPONENTS ==============
 
-const NumberInput = ({ label, value, onChange, min, max, step = 0.1, unit = '' }) => (
-  <div className="flex flex-col gap-1">
-    <label className="text-sm text-gray-400">{label}</label>
-    <div className="flex items-center gap-2">
-      <input
-        type="number"
-        value={value}
-        onChange={e => onChange(parseFloat(e.target.value) || 0)}
-        min={min}
-        max={max}
-        step={step}
-        className="w-24 px-2 py-1 bg-gray-700 rounded text-white"
-      />
-      {unit && <span className="text-gray-400 text-sm">{unit}</span>}
+// Keeps the raw text locally so a field can be cleared or hold a partial value
+// ("", "-", "1.") while typing; only finite numbers propagate to state.
+const NumberInput = ({ label, value, onChange, min, max, step = 0.1, unit = '' }) => {
+  const [text, setText] = useState(String(value));
+  useEffect(() => {
+    if (parseFloat(text) !== value) setText(String(value));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="text-sm text-gray-400">{label}</label>
+      <div className="flex items-center gap-2">
+        <input
+          type="number"
+          value={text}
+          onChange={e => {
+            setText(e.target.value);
+            const v = parseFloat(e.target.value);
+            if (Number.isFinite(v)) onChange(v);
+          }}
+          onBlur={() => setText(String(value))}
+          min={min}
+          max={max}
+          step={step}
+          className="w-24 px-2 py-1 bg-gray-700 rounded text-white"
+        />
+        {unit && <span className="text-gray-400 text-sm">{unit}</span>}
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 const SpeakerInput = ({ speaker, index, onChange, onRemove }) => (
   <div className="bg-gray-700 rounded p-4 space-y-3">
@@ -366,13 +97,7 @@ const SpeakerInput = ({ speaker, index, onChange, onRemove }) => (
           onChange={e => onChange(index, { ...speaker, type: e.target.value })}
           className="bg-gray-600 px-2 py-1 rounded text-white"
         >
-          <option value="Small Sealed">Small Sealed</option>
-          <option value="Small Ported">Small Ported</option>
-          <option value="Large Sealed">Large Sealed</option>
-          <option value="Large Ported">Large Ported</option>
-          <option value="Large Dipole">Large Dipole</option>
-          <option value="Subwoofer Sealed">Subwoofer Sealed</option>
-          <option value="Subwoofer Ported">Subwoofer Ported</option>
+          {SPEAKER_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
         </select>
       </div>
       {speaker.type === 'Large Dipole' && (
@@ -453,47 +178,52 @@ const FRCurvePreview = ({ fr, width = 120, height = 40 }) => {
   );
 };
 
-// ============== MAIN APP ==============
+// ============== CONFIG / PERMALINK ==============
 
-export default function RoomAcousticsApp() {
-  // Room state
-  const [room, setRoom] = useState({
-    length: 18,
-    width: 14,
-    height: 9,
-  });
-  
-  // Wall openings state
-  const [wallOpenings, setWallOpenings] = useState({
-    front: 0,
-    rear: 0,
-    left: 0,
-    right: 0,
-  });
-  
-  // Listening position state
-  const [listener, setListener] = useState({
-    x: 11,
-    y: 7,
-    z: 3.5,
-  });
-  
-  // Speakers state
-  const [speakers, setSpeakers] = useState([
+const DEFAULTS = {
+  room: { length: 18, width: 14, height: 9 },
+  wallOpenings: { front: 0, rear: 0, left: 0, right: 0 },
+  listener: { x: 11, y: 7, z: 3.5 },
+  speakers: [
     { name: 'Front Left', x: 2, y: 2, z: 3, type: 'Small Ported', orientation: 0, powerOffset: 0 },
     { name: 'Front Right', x: 2, y: 12, z: 3, type: 'Small Ported', orientation: 0, powerOffset: 0 },
     { name: 'Sub 1', x: 1, y: 1, z: 0, type: 'Subwoofer Sealed', orientation: 0, powerOffset: 0 },
     { name: 'Sub 2', x: 1, y: 13, z: 0, type: 'Subwoofer Sealed', orientation: 0, powerOffset: 0 },
-  ]);
-  
-  // EQ availability
-  const [eqAvailable, setEqAvailable] = useState({
-    main: false,
-    sub: true,
-  });
+  ],
+  eqAvailable: { main: false, sub: true },
+};
 
-  // Crossover frequency
-  const [crossoverFreq, setCrossoverFreq] = useState(null);
+// URL-safe base64 (unicode-safe, so speaker names with emoji/accents round-trip)
+const toUrlSafe = (str) =>
+  btoa(String.fromCharCode(...new TextEncoder().encode(str)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromUrlSafe = (str) => {
+  let s = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));
+};
+
+const loadInitialConfig = () => {
+  try {
+    const param = new URLSearchParams(window.location.search).get('c');
+    if (param) return parseConfig(JSON.parse(fromUrlSafe(param)));
+  } catch (e) {
+    console.error('Failed to load config from URL:', e);
+  }
+  return {};
+};
+
+// ============== MAIN APP ==============
+
+export default function RoomAcousticsApp() {
+  // Config state, seeded from the permalink (?c=...) if present.
+  const [initial] = useState(loadInitialConfig);
+  const [room, setRoom] = useState(initial.room ?? DEFAULTS.room); // raw input; use `geom` for math
+  const [wallOpenings, setWallOpenings] = useState(initial.wallOpenings ?? DEFAULTS.wallOpenings);
+  const [listener, setListener] = useState(initial.listener ?? DEFAULTS.listener);
+  const [speakers, setSpeakers] = useState(initial.speakers ?? DEFAULTS.speakers);
+  const [eqAvailable, setEqAvailable] = useState(initial.eqAvailable ?? DEFAULTS.eqAvailable);
+  const [crossoverFreq, setCrossoverFreq] = useState(initial.crossoverFreq ?? null);
 
   // Subwoofer optimizer state
   const [showSubOptimizer, setShowSubOptimizer] = useState(false);
@@ -515,8 +245,8 @@ export default function RoomAcousticsApp() {
   const addSpeaker = () => {
     setSpeakers([...speakers, {
       name: `Speaker ${speakers.length + 1}`,
-      x: room.length / 2,
-      y: room.width / 2,
+      x: geom.length / 2,
+      y: geom.width / 2,
       z: 0,
       type: 'Small Sealed',
       orientation: 0,
@@ -524,33 +254,29 @@ export default function RoomAcousticsApp() {
     }]);
   };
   
-  // Calculations
-  const volume = room.length * room.width * room.height;
+  // Calculations (on clamped dimensions so a half-typed "0" can't divide by zero)
+  const geom = useMemo(() => safeRoom(room), [room]);
+  const volume = geom.length * geom.width * geom.height;
   const schroederFreq = calcSchroederFreq(volume);
-  const fundamentalLength = calcModeFreq(1, 0, 0, room.length, room.width, room.height);
-  const fundamentalWidth = calcModeFreq(0, 1, 0, room.length, room.width, room.height);
-  const fundamentalHeight = calcModeFreq(0, 0, 1, room.length, room.width, room.height);
-  
-  const modes = useMemo(() => 
-    generateModes(room.length, room.width, room.height, 200),
-    [room.length, room.width, room.height]
+  const fundamentalLength = calcModeFreq(1, 0, 0, geom.length, geom.width, geom.height);
+  const fundamentalWidth = calcModeFreq(0, 1, 0, geom.length, geom.width, geom.height);
+  const fundamentalHeight = calcModeFreq(0, 0, 1, geom.length, geom.width, geom.height);
+
+  const modes = useMemo(
+    () => generateModes(geom.length, geom.width, geom.height, 200),
+    [geom]
   );
   
   const modesUpToSchroeder = modes.filter(m => m.freq <= schroederFreq);
   
   const modalAnalysis = useMemo(() => {
     return modes.filter(m => m.freq <= 150).map(mode => {
-      const lpPressure = calcPressureAtPosition(
-        listener.x, listener.y, listener.z, mode, room, wallOpenings
-      );
-      
+      const lpPressure = calcPressureAtPosition(listener, mode, geom, wallOpenings);
+
       const speakerExcitation = speakers.map(speaker => {
-        let excitation;
-        if (speaker.type === 'Large Dipole') {
-          excitation = calcDipoleExcitation(speaker, mode, room);
-        } else {
-          excitation = calcPressureAtPosition(speaker.x, speaker.y, speaker.z, mode, room, wallOpenings);
-        }
+        const excitation = speaker.type === 'Large Dipole'
+          ? calcDipoleExcitation(speaker, mode, geom)
+          : calcPressureAtPosition(speaker, mode, geom, wallOpenings);
         // Apply power offset
         const powerFactor = Math.pow(10, speaker.powerOffset / 20);
         return { name: speaker.name, excitation, weighted: excitation * powerFactor };
@@ -558,15 +284,15 @@ export default function RoomAcousticsApp() {
       
       return { ...mode, lpPressure, speakerExcitation };
     });
-  }, [modes, listener, speakers, room, wallOpenings]);
-  
+  }, [modes, listener, speakers, geom, wallOpenings]);
+
   const speakerAnalysis = useMemo(() => {
     return speakers.map(speaker => ({
       ...speaker,
-      sbir: calcSBIR(speaker, room),
-      boundaryGain: calcBoundaryGain(speaker, room, wallOpenings),
+      sbir: calcSBIR(speaker, geom),
+      boundaryGain: calcBoundaryGain(speaker, geom, wallOpenings),
     }));
-  }, [speakers, room, wallOpenings]);
+  }, [speakers, geom, wallOpenings]);
   
   // Key findings
   const keyFindings = useMemo(() => {
@@ -600,26 +326,9 @@ export default function RoomAcousticsApp() {
   // Subwoofer optimizer results
   const subOptimizerResults = useMemo(() => {
     if (!showSubOptimizer) return null;
-
-    const modesForOptimization = modes.filter(m => m.freq <= 120);
-
-    // Generate and score ALL combinations for selected numSubs
-    const allConfigs = generateAllConfigurations(subOptimizerConfig.numSubs, room);
-
-    const scoredConfigs = allConfigs.map(config => ({
-      ...config,
-      score: scoreSubConfig(config.positions, modesForOptimization, room, listener),
-    }));
-
-    // Sort by score, take top 20
-    scoredConfigs.sort((a, b) => b.score.overall - a.score.overall);
-
-    return {
-      totalEvaluated: allConfigs.length,
-      topConfigs: scoredConfigs.slice(0, 20),
-      bestConfig: scoredConfigs[0],
-    };
-  }, [showSubOptimizer, subOptimizerConfig, room, listener, modes]);
+    // Scores every combination of the 16 candidate floor positions.
+    return optimizeSubs(subOptimizerConfig.numSubs, geom, listener, modes);
+  }, [showSubOptimizer, subOptimizerConfig, geom, listener, modes]);
 
   // Generate LLM prompt
   const generateLLMPrompt = () => {
@@ -658,19 +367,19 @@ Analyze this room acoustics data and provide recommendations for:
 - Height (0,0,1): ${fundamentalHeight.toFixed(1)} Hz
 
 ## Room Ratios (normalized to height)
-- H:W:L = 1 : ${(room.width/room.height).toFixed(2)} : ${(room.length/room.height).toFixed(2)}
+- H:W:L = 1 : ${(geom.width/geom.height).toFixed(2)} : ${(geom.length/geom.height).toFixed(2)}
 
 ## Listening Position
-- From front wall: ${listener.x.toFixed(1)} ft (${(listener.x/room.length*100).toFixed(0)}% of length)
-- From left wall: ${listener.y.toFixed(1)} ft (${(listener.y/room.width*100).toFixed(0)}% of width)
-- Ear height: ${listener.z.toFixed(1)} ft (${(listener.z/room.height*100).toFixed(0)}% of height)
+- From front wall: ${listener.x.toFixed(1)} ft (${(listener.x/geom.length*100).toFixed(0)}% of length)
+- From left wall: ${listener.y.toFixed(1)} ft (${(listener.y/geom.width*100).toFixed(0)}% of width)
+- Ear height: ${listener.z.toFixed(1)} ft (${(listener.z/geom.height*100).toFixed(0)}% of height)
 
 ## Speakers/Subwoofers
-${speakers.map(s => `### ${s.name}
+${speakers.map((s, i) => `### ${s.name}
 - Position: (${s.x.toFixed(1)}', ${s.y.toFixed(1)}', ${s.z.toFixed(1)}')
 - Type: ${s.type}
 - Power offset: ${s.powerOffset} dB
-- Boundary gain: +${speakerAnalysis.find(sa => sa.name === s.name)?.boundaryGain.toFixed(1) || 0} dB
+- Boundary gain: +${(speakerAnalysis[i]?.boundaryGain ?? 0).toFixed(1)} dB
 ${s.type === 'Large Dipole' ? `- Orientation: ${s.orientation}°` : ''}`).join('\n\n')}
 
 ## EQ / Room Correction Availability
@@ -709,7 +418,7 @@ ${modalAnalysis.slice(0, 30).map(m =>
 
 ## SBIR Analysis by Speaker
 ${speakerAnalysis.map(s => `### ${s.name}
-${s.sbir.map(sb => `- ${sb.boundary}: ${sb.distance.toFixed(1)} ft → ${sb.freq.toFixed(0)} Hz null`).join('\n')}`).join('\n\n')}
+${s.sbir.map(sb => `- ${sb.boundary}: ${sb.distance.toFixed(1)} ft → first cancellation ~${sb.freq.toFixed(0)} Hz (quarter wavelength)`).join('\n')}`).join('\n\n')}
 
 ## Analysis Request
 Based on this data, please provide:
@@ -752,26 +461,15 @@ Based on this data, please provide:
     });
   };
   
-  const deserializeCompact = (data) => {
-    if (data.r) setRoom({ length: data.r[0], width: data.r[1], height: data.r[2] });
-    if (data.w) setWallOpenings({ front: data.w[0], rear: data.w[1], left: data.w[2], right: data.w[3] });
-    if (data.l) setListener({ x: data.l[0], y: data.l[1], z: data.l[2] });
-    if (data.s) setSpeakers(data.s.map(s => ({
-      name: s[0], x: s[1], y: s[2], z: s[3],
-      type: s[4],
-      orientation: s[5] || 0,
-      powerOffset: s[6] || 0,
-    })));
-    if (data.e) setEqAvailable({ main: data.e[0] === 1, sub: data.e[1] === 1 });
-    if (data.c) setCrossoverFreq(data.c);
-  };
-  
-  // URL-safe base64
-  const toUrlSafe = (str) => btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const fromUrlSafe = (str) => {
-    let s = str.replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    return atob(s);
+  // Apply a config in either the verbose or compact format (validated by parseConfig).
+  const applyConfig = (data) => {
+    const cfg = parseConfig(data);
+    if (cfg.room) setRoom(cfg.room);
+    if (cfg.wallOpenings) setWallOpenings(cfg.wallOpenings);
+    if (cfg.listener) setListener(cfg.listener);
+    if (cfg.speakers) setSpeakers(cfg.speakers);
+    if (cfg.eqAvailable) setEqAvailable(cfg.eqAvailable);
+    setCrossoverFreq(cfg.crossoverFreq);
   };
   
   const generatePermalink = () => {
@@ -781,21 +479,6 @@ Based on this data, please provide:
     return url.toString();
   };
   
-  // Load from URL on mount
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const configParam = params.get('c');
-    if (configParam) {
-      try {
-        const json = fromUrlSafe(configParam);
-        const data = JSON.parse(json);
-        deserializeCompact(data);
-      } catch (e) {
-        console.error('Failed to load config from URL:', e);
-      }
-    }
-  }, []);
-
   // Sync state to URL
   useEffect(() => {
     const compressed = toUrlSafe(serializeCompact());
@@ -806,21 +489,7 @@ Based on this data, please provide:
 
   const deserializeState = (jsonStr) => {
     try {
-      const data = JSON.parse(jsonStr);
-      // Handle compact format
-      if (data.v && data.r) {
-        deserializeCompact(data);
-        setImportText('');
-        setShowImportExport(false);
-        return true;
-      }
-      // Handle verbose format
-      if (data.room) setRoom(data.room);
-      if (data.wallOpenings) setWallOpenings(data.wallOpenings);
-      if (data.listener) setListener(data.listener);
-      if (data.speakers) setSpeakers(data.speakers);
-      if (data.eqAvailable) setEqAvailable(data.eqAvailable);
-      if (data.crossoverFreq) setCrossoverFreq(data.crossoverFreq);
+      applyConfig(JSON.parse(jsonStr));
       setImportText('');
       setShowImportExport(false);
       return true;
@@ -921,7 +590,7 @@ Based on this data, please provide:
               <NumberInput label="Ear height" value={listener.z} onChange={v => setListener({...listener, z: v})} unit="ft" />
             </div>
             <div className="text-sm text-gray-400 mt-2">
-              Position: {(listener.x/room.length*100).toFixed(0)}% from front, {(listener.y/room.width*100).toFixed(0)}% from left, {(listener.z/room.height*100).toFixed(0)}% height
+              Position: {(listener.x/geom.length*100).toFixed(0)}% from front, {(listener.y/geom.width*100).toFixed(0)}% from left, {(listener.z/geom.height*100).toFixed(0)}% height
             </div>
           </div>
         </div>
@@ -1013,7 +682,7 @@ Based on this data, please provide:
             </div>
             <div className="bg-gray-700 rounded p-3">
               <div className="text-sm text-gray-400">Room Ratio (H:W:L)</div>
-              <div className="text-xl font-bold">1 : {(room.width/room.height).toFixed(2)} : {(room.length/room.height).toFixed(2)}</div>
+              <div className="text-xl font-bold">1 : {(geom.width/geom.height).toFixed(2)} : {(geom.length/geom.height).toFixed(2)}</div>
             </div>
           </div>
           
@@ -1472,14 +1141,15 @@ Based on this data, please provide:
                   <div className="bg-gray-700 rounded p-4">
                     <h4 className="font-medium mb-2">How This Works</h4>
                     <p className="text-sm text-gray-300">
-                      The optimizer predicts the frequency response at your listening position for each subwoofer configuration.
-                      It scores configurations based on <strong>flatness</strong> — lower peak-to-peak variation means more even bass response.
+                      For every combination of 16 candidate floor positions, the optimizer predicts the 20–120 Hz response at your
+                      listening position with a <strong>modal sum</strong> (the method used by Welti &amp; Devantier, JAES 2006) and
+                      ranks configurations by <strong>flatness</strong>: score = 100 − 10 × (standard deviation of the response in dB).
                     </p>
                     <ul className="mt-2 text-sm text-gray-400 list-disc list-inside space-y-1">
-                      <li>Multi-sub setups can <strong>cancel</strong> problematic room modes via phase opposition</li>
+                      <li>Subs are summed coherently (same level and delay), so multi-sub layouts can <strong>cancel</strong> modes via phase opposition</li>
                       <li>Opposite corners cancel modes where n+m+l is odd (e.g., the fundamental modes)</li>
                       <li>Midwall placements sit at nulls for odd modes in that dimension</li>
-                      <li>Positions are scored by the predicted frequency response at your listening position</li>
+                      <li>Assumes a rigid rectangular room, equal damping for all modes (RT60 0.4 s), and ignores wall openings. Use it to compare layouts, not to predict absolute levels; measure to confirm.</li>
                     </ul>
                   </div>
                 </div>
@@ -1496,7 +1166,7 @@ Based on this data, please provide:
             style={{ 
               width: '100%',
               maxWidth: '500px',
-              aspectRatio: `${room.width} / ${room.length}`
+              aspectRatio: `${geom.width} / ${geom.length}`
             }}
           >
             {/* Wall labels */}
@@ -1559,8 +1229,8 @@ Based on this data, please provide:
                   speaker.type === 'Large Dipole' ? 'bg-purple-600 border-purple-300' : 'bg-green-600 border-green-300'
                 }`}
                 style={{
-                  left: `${(speaker.y / room.width) * 100}%`,
-                  top: `${(speaker.x / room.length) * 100}%`,
+                  left: `${(speaker.y / geom.width) * 100}%`,
+                  top: `${(speaker.x / geom.length) * 100}%`,
                 }}
                 title={speaker.name}
               >
@@ -1572,8 +1242,8 @@ Based on this data, please provide:
             <div
               className="absolute w-8 h-8 bg-blue-500 rounded-full border-2 border-white flex items-center justify-center transform -translate-x-1/2 -translate-y-1/2"
               style={{
-                left: `${(listener.y / room.width) * 100}%`,
-                top: `${(listener.x / room.length) * 100}%`,
+                left: `${(listener.y / geom.width) * 100}%`,
+                top: `${(listener.x / geom.length) * 100}%`,
               }}
             >
               👤
